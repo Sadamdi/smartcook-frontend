@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:smartcook/auth/resetpassword.dart';
 import 'package:smartcook/helper/color.dart';
 import 'package:smartcook/service/api_service.dart';
+import 'package:smartcook/service/otp_cooldown_service.dart';
 
 class mailpassword extends StatefulWidget {
   final String email;
@@ -18,10 +20,41 @@ class _mailpasswordState extends State<mailpassword> {
   final List<TextEditingController> _otpControllers =
       List.generate(4, (_) => TextEditingController());
 
+  int _expirySeconds = 0;
+  int _resendCooldownSeconds = 0;
+  Timer? _timer;
+
   @override
   void dispose() {
     for (final c in _otpControllers) c.dispose();
+    _timer?.cancel();
     super.dispose();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _initTimers();
+  }
+
+  Future<void> _initTimers() async {
+    final key = 'forgot:${widget.email}';
+    final expiry = await OtpCooldownService.getRemainingExpiry(key);
+    final cooldown = await OtpCooldownService.getRemainingCooldown(key);
+    setState(() {
+      _expirySeconds = expiry;
+      _resendCooldownSeconds = cooldown;
+    });
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      setState(() {
+        if (_expirySeconds > 0) _expirySeconds--;
+        if (_resendCooldownSeconds > 0) _resendCooldownSeconds--;
+      });
+    });
   }
 
   void _validateAndSubmit() async {
@@ -55,13 +88,62 @@ class _mailpasswordState extends State<mailpassword> {
     );
   }
 
+  Future<void> _resendOtp() async {
+    if (_isLoading || _resendCooldownSeconds > 0) return;
+    setState(() => _isLoading = true);
+    final res = await ApiService.post(
+      '/api/auth/forgot-password',
+      body: {'email': widget.email},
+      useAuth: false,
+    );
+    if (!mounted) return;
+    setState(() => _isLoading = false);
+
+    if (!res.success) {
+      // Jika kena rate limit, gunakan retry_after_seconds
+      int? retryAfter;
+      if (res.code == 'OTP_SEND_RATE_LIMIT' && res.data is Map<String, dynamic>) {
+        final data = res.data as Map<String, dynamic>;
+        final ra = data['retry_after_seconds'];
+        if (ra is num && ra > 0) {
+          retryAfter = ra.toInt();
+        }
+      }
+      if (retryAfter != null) {
+        final key = 'forgot:${widget.email}';
+        await OtpCooldownService.setCooldown(key, retryAfter);
+        setState(() => _resendCooldownSeconds = retryAfter!);
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res.message ?? 'Gagal mengirim ulang OTP')),
+      );
+      return;
+    }
+
+    // Sukses kirim OTP baru
+    int expirySec = 600;
+    if (res.data is Map<String, dynamic>) {
+      final data = res.data as Map<String, dynamic>;
+      final expires = data['expires_in_seconds'];
+      if (expires is num && expires > 0) {
+        expirySec = expires.toInt();
+      }
+    }
+    final key = 'forgot:${widget.email}';
+    await OtpCooldownService.setCooldown(key, 60);
+    await OtpCooldownService.setExpiry(key, expirySec);
+    setState(() {
+      _resendCooldownSeconds = 60;
+      _expirySeconds = expirySec;
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Kode OTP baru telah dikirim')),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final screenheight = MediaQuery.of(context).size.height;
-    final screenwidth = MediaQuery.of(context).size.width;
-
-    double basewidth = 430;
-    double scale = screenwidth / basewidth;
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(
@@ -104,6 +186,25 @@ class _mailpasswordState extends State<mailpassword> {
                 ),
                 textAlign: TextAlign.center,
               ),
+              const SizedBox(height: 12),
+              if (_expirySeconds > 0) ...[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Text('⏰ '),
+                    Text(
+                      'Kode akan expired dalam ${OtpCooldownService.formatSeconds(_expirySeconds)}',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ],
+                ),
+              ] else ...[
+                const Text(
+                  'Kode OTP sudah expired. Kirim ulang OTP.',
+                  style: TextStyle(fontSize: 12, color: Colors.red),
+                  textAlign: TextAlign.center,
+                ),
+              ],
               SizedBox(height: 40),
               Padding(
                 padding: EdgeInsets.symmetric(horizontal: 40),
@@ -145,6 +246,16 @@ class _mailpasswordState extends State<mailpassword> {
                           fontSize: 25,
                         ),
                       ),
+              ),
+              const SizedBox(height: 12),
+              TextButton(
+                onPressed:
+                    _isLoading || _resendCooldownSeconds > 0 ? null : _resendOtp,
+                child: Text(
+                  _resendCooldownSeconds > 0
+                      ? 'Resend OTP (${_resendCooldownSeconds}s)'
+                      : 'Resend OTP',
+                ),
               ),
             ],
           ),
